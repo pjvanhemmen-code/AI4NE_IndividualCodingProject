@@ -3,7 +3,7 @@
 Individual coding project for *AI for Nature and Environment* (Tilburg University, 2026), by Joran van Hemmen.
 
 - **Report:** <https://pjvanhemmen-code.github.io/AI4NE_proposal/report.html>
-- **Presentation (video):** <https://youtu.be/2x09ddJih0o>
+- **Presentation (video):** [<https://youtu.be/2x09ddJih0o>](https://youtu.be/2x09ddJihOo?si=O4ue6P5lC8ZDKwzL)
 
 Given a Landsat 8 image of a forest-loss event in Indonesia, predict what the forest was cleared for:
 **plantation**, **smallholder agriculture**, **grassland/shrubland** or **other**. Four models are compared on the
