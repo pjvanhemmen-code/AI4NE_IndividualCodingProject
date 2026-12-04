@@ -1,0 +1,494 @@
+---
+title: Classifying drivers of deforestation in Indonesia from Landsat 8 imagery
+subtitle: 'AI for Nature and Environment: individual coding project'
+author: Joran van Hemmen
+date: today
+format:
+  html:
+    embed-resources: true
+    code-fold: true
+    code-summary: Show code
+    toc: true
+    theme: cosmo
+jupyter: python3
+execute:
+  warning: false
+---
+
+<!--
+HOW TO USE THIS FILE
+- Write your own prose under each heading. Target 1,000-1,500 words in total (code and captions not counted).
+  Suggested budget: Introduction 150, Data 150, Preprocessing 100, Models 200, Results 250, Discussion 300, AI statement 60.
+- The comments like this one are prompts for you; they do not show up in the rendered HTML. Delete them when done.
+- The figures and numbers are computed when you render. Refer to them by their labels, e.g. @fig-confusion, @tbl-test.
+- Needs: results/features.npz and results/meta.csv (made by src/features.py) and the dataset at DATA_DIR for the images.
+- Render with:  quarto render report.qmd
+-->
+
+**Presentation (7 min):** [watch on YouTube](https://youtu.be/2x09ddJihOo?si=O4ue6P5lC8ZDKwzL)
+
+<iframe width="560" height="315" src="https://www.youtube.com/embed/2x09ddJihOo?si=llO6X2MBpE2RfEa_" title="YouTube video player" frameborder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" referrerpolicy="strict-origin-when-cross-origin" allowfullscreen data-external="1"></iframe>
+
+```{python}
+#| label: setup
+#| code-summary: 'Setup: imports, paths and data loading'
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+from IPython.display import Markdown
+from PIL import Image
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import accuracy_score, confusion_matrix, f1_score, precision_recall_fscore_support
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+
+DATA_DIR = Path("deep/downloads/ForestNetDataset")  # unzipped ForestNet dataset (only needed for the images)
+RESULTS = Path("results")                           # cached features from src/features.py
+CLASSES = ["Plantation", "Smallholder agriculture", "Grassland shrubland", "Other"]
+SHORT = ["Plantation", "Smallholder", "Grassland", "Other"]
+SEED = 0
+
+meta = pd.read_csv(RESULTS / "meta.csv")
+features = np.load(RESULTS / "features.npz")
+X_stats, X_emb = features["stats"], features["emb"]
+stat_names = list(features["stat_names"])
+y = meta["merged_label"].map({c: i for i, c in enumerate(CLASSES)}).to_numpy()
+split = meta["split"].to_numpy()
+tr, va, te = (split == s for s in ["train", "val", "test"])
+
+plt.rcParams.update({"figure.dpi": 110, "axes.spines.top": False, "axes.spines.right": False})
+COLORS = {"Majority class": "#9e9e9e", "Random forest": "#e08a3c",
+          "CNN features": "#3b78b0", "CNN features + band statistics": "#2e9c74"}
+
+
+def load_rgb(example_path, stretch=True):
+    """Visible composite of one example, contrast-stretched for display only."""
+    rgb = np.asarray(Image.open(DATA_DIR / example_path / "images" / "visible" / "composite.png").convert("RGB"))
+    rgb = rgb.astype(float)
+    if stretch:
+        lo, hi = np.percentile(rgb, [1, 99], axis=(0, 1))
+        rgb = np.clip((rgb - lo) / (hi - lo + 1e-6), 0, 1)
+    return rgb
+```
+
+## Introduction
+Deforestation is a major driver for carbon emissions and biodiversity loss. Indonesia is one of the tropical countries losing primary forest the fastest (Austin et al., 2019). In 2025 alone it lost about 296,000 ha primary forest. This is 14% more than in 2024 and it the fourth-largest area in the tropics (Jong, 2026).
+
+It is also important to know why the forest is lost. Austin et al. (2019) attributed over two-fifths of Indonesia's 2001-2016 deforestation to oil palm and timber plantations and about one-fifth to grassland conversion. They found that drivers shift across regions and years, and called for ways to monitor over time. From the 30th of December 2026, the EU Deforestation Regulation will also require large companies to show that palm oil, wood, rubber, and other covered commodities they sell in the EU are deforestation-free (Regulation (EU) 2023/1115; Regulation (EU) 2025/2650).
+
+Typically, driver labels come from experts who inspect high-resolution imagery one event at a time (Austin et al., 2019), which does not scale to yearly monitoring. Irvin et al. (2020) showed with ForestNet that deep learning on free Landsat 8 imagery can automate the task. 
+
+This project classifies the direct driver of a forest-loss event from a Landsat 8 image into four classes: plantation, smallholder agriculture, grassland/shrubland, and other. It compares a random forest (RF) on per-band statistics with transfer learning: frozen ResNet-18 features plus logistic regression (LR).
+
+
+## Method
+### Data
+The project uses the ForestNet dataset (Irvin et al., 2020), released under CC BY 4.0. Its forest-loss events come from the Global Forest Change maos (Hansen et al., 2013) and date from 2001-2016. An expert labelled each event's driver from high-resolution imagery, as in Austin et al. (2019).
+
+Each example is a 332 x 332-pixel Landsat 8 image at 15 m resolution (about 5 x 5 km), centred on the event, with RGB and three infrared bands (NIR, SWIR1, SWIR2). The image is a cloud-reduced composite of scenes from 2013-2020. The earliest scene was taken a median of 4 years (range 1-15) after the loss, so the images mostly show the land use that replaced the forest. @fig-examples shows example images.
+
+Twelve detailed labels are merged into four imbalanced classess (@tbl-data). Small-scale oil palm counts as smallholder agriculture, not plantation.
+
+The official split (1,616 training, 473 validation, 668 test) is spatially separated, which prevents leakage between neighbouring, near-identical areas. Validation and test labels were checked by hand, so they are cleaner than the training labels.
+
+| Class | Detailed labels | Events | Share |
+|---|---|---:|---:|
+| Plantation | Oil palm, timber, other large-scale | 1,173 | 43% |
+| Smallholder agriculture | Small-scale agriculture, mixed plantation, small-scale oil palm | 912 | 33% |
+| Other | Mining, fish ponds, logging roads, secondary forest, other | 407 | 15% |
+| Grassland/shrubland | Grassland/shrubland | 265 | 10% |
+| **Total** | | **2,757** | |
+
+: Driver classes, the detailed labels merged into each, and class sizes. Shares do not sum to 100% because of rounding. {#tbl-data}
+
+
+
+
+```{python}
+#| label: tbl-classes
+#| tbl-cap: Number of forest-loss events per driver class and split.
+counts = pd.crosstab(meta["merged_label"], meta["split"]).reindex(index=CLASSES, columns=["train", "val", "test"])
+counts.loc["Total"] = counts.sum()
+counts["Total"] = counts.sum(axis=1)
+counts
+```
+
+```{python}
+#| label: fig-examples
+#| fig-cap: One training example per driver class (Landsat 8 visible composite, contrast-stretched for display). The dashed square is the 160 × 160 px centre crop that the models see.
+train_meta = meta[tr]
+fig, axes = plt.subplots(1, 4, figsize=(12, 3.4))
+for ax, cls in zip(axes, CLASSES):
+    row = train_meta[train_meta["merged_label"] == cls].iloc[1]
+    ax.imshow(load_rgb(row["example_path"]))
+    ax.add_patch(plt.Rectangle((86, 86), 160, 160, fill=False, ls="--", lw=1.2, ec="white"))
+    ax.set_title(f"{cls}\n{row['label']}, loss in {row['year']}", fontsize=9)
+    ax.axis("off")
+plt.tight_layout()
+plt.show()
+```
+
+### Preprocessing and features
+
+Each event contributes one cloud-reduced composite rather than its individual scenes. Following Irvin et al. (2020), images are centre-cropped to 160 × 160 pixels (about 2.4 × 2.4 km), keeping the event and reducing  surrounding land use (dashed square in @fig-examples).
+
+The random forest uses 35 features: the mean, standard deviation and 10th, 50th and 90th percentiles of R, G, B, NIR, SWIR1, SWIR2 and the vegetation index NDVI = (NIR − Red)/(NIR + Red).
+
+For the CNN, the RGB bands are contrast-stretched with fixed percentiles (the 1st and the 99th) computed on 300 training images only (to avoid leakage), then ImageNet-normalised. An ImageNet-pretrained ResNet-18 (Wightman et al., 2021) without its final layer gives 512 features per image. These are averaged over the original, two flips and a 180° rotation, since overhead imagery has no natural "up".
+
+`src/features.py` computes all features once and saves them in `results/`.
+
+**Core of the feature extraction** (shown only; the full script is `src/features.py`, and its output is already saved in `results/`):
+
+```python
+def centre_crop(a, size=160):
+    """Crop the central size x size pixels; the forest-loss event is centred in every image."""
+    h, w = a.shape[:2]
+    top, left = (h - size) // 2, (w - size) // 2
+    return a[top:top + size, left:left + size]
+
+
+def band_statistics(rgb, ir):
+    """Summary statistics per band, plus NDVI = (NIR - Red) / (NIR + Red)."""
+    red, nir = rgb[..., 0], ir[..., 0]
+    ndvi = (nir - red) / (nir + red + 1e-6)
+    channels = np.concatenate([rgb, ir, ndvi[..., None]], axis=2).reshape(-1, 7)
+    return np.concatenate([channels.mean(axis=0), channels.std(axis=0),
+                           np.percentile(channels, [10, 50, 90], axis=0).ravel()])
+
+
+def build_backbone(weights_path):
+    """ImageNet-pretrained ResNet-18 with the final classification layer removed (512-d output)."""
+    model = torchvision.models.resnet18(weights=None)
+    model.load_state_dict(torch.load(weights_path, map_location="cpu", weights_only=True))
+    model.fc = torch.nn.Identity()
+    return model.eval()
+
+
+@torch.no_grad()
+def embed(model, batch):
+    """Average the embedding over 4 views: original, horizontal flip, vertical flip, 180-degree rotation."""
+    views = [batch, batch.flip(-1), batch.flip(-2), batch.flip(-1).flip(-2)]
+    return torch.stack([model(v) for v in views]).mean(0).numpy()
+```
+
+### Models
+
+Four models are compared (@tbl-val). A majority-class baseline always predicts plantation, which sets the floor any useful model must beat. A 500-tree random forest on the 35 band statistics is similar to the baseline of Irvin et al. (2020), without its auxiliary variables. But it also uses the infrared bands. The transfer-learning model fits a logistic regression on standardised, frozen ResNet-18 features. A fourth model adds the band statistics, which supply infrared and NDVI information the RGB network does not see.
+
+Transfer learning suits this task. About 1,600 training images are far too few to train ResNet-18 (about 11 million parameters) from scratch, but edges, textures and shapes learned on ImageNet carry over to satellite images. The network also captures spatial pattern, such as plantation grids versus irregular smallholder plots, which band statistics discard. Unlike in the proposal, the network is frozen rather than fine-tuned: this limits overfitting, lets the classifier train in seconds without a GPU and is a standard transfer-learning approach.
+
+The forest and both logistic regressions use balanced class weights, with settings chosen on validation macro-F1 (@tbl-val). Adding the band statistics did not improve that score, so the CNN-features model is the main model. The test set is used once.
+
+Macro-F1 is the main metric because accuracy rewards the majority class: always predicting plantation already gives about 40% accuracy. Test scores get 95% confidence intervals from 1,000 bootstrap resamples, and a paired bootstrap estimates the uncertainty of the CNN–forest difference.
+
+```{python}
+#| label: tbl-val
+#| tbl-cap: Model selection on the validation set. Each model is trained on the training set; the setting with the highest validation macro-F1 is kept.
+def macro_f1(y_true, y_pred):
+    return f1_score(y_true, y_pred, average="macro")
+
+
+def logreg(C):
+    return make_pipeline(StandardScaler(),
+                         LogisticRegression(C=C, class_weight="balanced", max_iter=5000))
+
+
+def forest(max_features, min_samples_leaf):
+    return RandomForestClassifier(n_estimators=500, max_features=max_features, min_samples_leaf=min_samples_leaf,
+                                  class_weight="balanced_subsample", n_jobs=-1, random_state=SEED)
+
+
+inputs = {
+    "Random forest": X_stats,
+    "CNN features": X_emb,
+    "CNN features + band statistics": np.hstack([X_emb, X_stats]),
+}
+grids = {
+    "Random forest": {f"max_features={mf}, min_samples_leaf={ml}": forest(mf, ml)
+                      for mf in ["sqrt", 0.3] for ml in [1, 3, 5]},
+    "CNN features": {f"C={C}": logreg(C) for C in [0.0003, 0.001, 0.003, 0.01, 0.03, 0.1]},
+    "CNN features + band statistics": {f"C={C}": logreg(C) for C in [0.0003, 0.001, 0.003, 0.01, 0.03, 0.1]},
+}
+
+selected, val_rows = {}, []
+majority = np.bincount(y[tr]).argmax()
+val_rows.append(["Majority class", f"always '{CLASSES[majority]}'", macro_f1(y[va], np.full(va.sum(), majority))])
+for name, grid in grids.items():
+    X = inputs[name]
+    scores = {}
+    for setting, model in grid.items():
+        model.fit(X[tr], y[tr])
+        scores[setting] = (macro_f1(y[va], model.predict(X[va])), model)
+    best = max(scores, key=lambda s: scores[s][0])
+    selected[name] = scores[best][1]
+    val_rows.append([name, best, scores[best][0]])
+
+val_table = pd.DataFrame(val_rows, columns=["Model", "Selected setting", "Validation macro-F1"])
+val_table.style.format({"Validation macro-F1": "{:.3f}"}).hide(axis="index")
+```
+
+## Results
+
+All learned models score well above the majority-class baseline (macro-F1 0.14; @tbl-test). The CNN-features model reaches 0.65 (95% CI 0.60–0.68), against 0.57 (0.52–0.61) for the random forest. The paired-bootstrap difference is +0.08 (95% CI +0.03 to +0.13), which excludes zero. Adding the band statistics gives the highest test score, 0.68 (0.64–0.71), although validation did not favour it; the CNN-features model stays the main model as selected. For reference, Irvin et al. (2020) report 0.44 for a random forest on visible bands, 0.70 for a CNN on visible bands and 0.75 for ForestNet.
+
+Per class (@fig-perclass), the CNN beats the forest on plantation (0.81 vs 0.67), smallholder agriculture (0.69 vs 0.58) and grassland/shrubland (0.47 vs 0.35). "Other" is the exception: the forest scores 0.67 and the CNN 0.61, while CNN + statistics reaches 0.68. Grassland/shrubland is the weakest class for every model, including ForestNet (0.58).
+
+The forest predicts 26% of plantation events as smallholder agriculture and 30% of smallholder events as plantation, and recognises only 25% of grassland/shrubland (@fig-confusion). The CNN cuts these confusions to 14% and 10% and raises grassland recall to 51%; its remaining grassland errors are spread across the other three classes.
+
+Four further checks complete the picture. At confidence ≥ 0.7, the main model keeps 51% of events at 85% accuracy; at ≥ 0.9, it keeps 19% at 95% (@tbl-confidence). Accuracy per year of loss ranges from 0.54 to 0.87, with no clear trend (@fig-year). Errors are spread across all islands roughly in proportion to their number of events (@fig-map). Accuracy is similar on Sumatra (0.70, n = 290), Kalimantan (0.73, n = 267) and Papua (0.72, n = 39) but lower on Sulawesi (0.54, 95% CI 0.42–0.65, n = 65), where only 11% of events are plantations. The forest's most important feature is mean SWIR1, followed by the standard deviations of red and blue (@fig-importance).
+
+```{python}
+#| label: tbl-test
+#| tbl-cap: Test-set performance (668 events). The 95% confidence intervals come from 1,000 bootstrap resamples of the test set.
+rng = np.random.default_rng(SEED)
+boot_idx = [rng.integers(0, te.sum(), te.sum()) for _ in range(1000)]
+y_test = y[te]
+
+preds = {"Majority class": np.full(te.sum(), majority)}
+probas = {}
+for name, model in selected.items():
+    preds[name] = model.predict(inputs[name][te])
+    probas[name] = model.predict_proba(inputs[name][te])
+
+test_rows = []
+for name, p in preds.items():
+    boots = [macro_f1(y_test[b], p[b]) for b in boot_idx]
+    lo, hi = np.percentile(boots, [2.5, 97.5])
+    test_rows.append([name, accuracy_score(y_test, p), macro_f1(y_test, p), f"[{lo:.2f}, {hi:.2f}]"])
+test_table = pd.DataFrame(test_rows, columns=["Model", "Accuracy", "Macro-F1", "95% CI (macro-F1)"])
+
+BEST = max(selected, key=lambda n: macro_f1(y[va], selected[n].predict(inputs[n][va])))
+test_table.style.format({"Accuracy": "{:.3f}", "Macro-F1": "{:.3f}"}).hide(axis="index")
+```
+
+```{python}
+#| label: paired-difference
+diff = [macro_f1(y_test[b], preds[BEST][b]) - macro_f1(y_test[b], preds["Random forest"][b]) for b in boot_idx]
+d_lo, d_hi = np.percentile(diff, [2.5, 97.5])
+d = macro_f1(y_test, preds[BEST]) - macro_f1(y_test, preds["Random forest"])
+Markdown(f"Best model on validation: **{BEST}**. Its test macro-F1 is **{d:+.3f}** compared with the random forest "
+         f"(paired bootstrap 95% CI of the difference: [{d_lo:+.3f}, {d_hi:+.3f}]).")
+```
+
+```{python}
+#| label: fig-perclass
+#| fig-cap: 'Test F1 per driver class for each model. Dashed line: per-class F1 of ForestNet as reported by Irvin et al. (2020).'
+paper_f1 = [0.86, 0.79, 0.58, 0.79]
+models = [m for m in preds if m != "Majority class"]
+width = 0.8 / len(models)
+fig, ax = plt.subplots(figsize=(8, 3.6))
+for i, m in enumerate(models):
+    f1s = precision_recall_fscore_support(y_test, preds[m], labels=range(4), zero_division=0)[2]
+    ax.bar(np.arange(4) + (i - (len(models) - 1) / 2) * width, f1s, width, label=m, color=COLORS[m])
+for k, v in enumerate(paper_f1):
+    ax.hlines(v, k - 0.42, k + 0.42, colors="black", linestyles="--", lw=1, label="ForestNet (paper)" if k == 0 else None)
+ax.set_xticks(range(4), SHORT)
+ax.set_ylabel("Test F1")
+ax.set_ylim(0, 1)
+ax.legend(fontsize=8, frameon=False, ncol=2, loc="upper right")
+plt.tight_layout()
+plt.show()
+```
+
+```{python}
+#| label: fig-confusion
+#| fig-cap: Test confusion matrices, normalised per true class (rows sum to 1; numbers in brackets are counts).
+fig, axes = plt.subplots(1, 2, figsize=(10, 4.2))
+for ax, m in zip(axes, ["Random forest", BEST]):
+    cm = confusion_matrix(y_test, preds[m], labels=range(4))
+    cmn = cm / cm.sum(axis=1, keepdims=True)
+    ax.imshow(cmn, cmap="Blues", vmin=0, vmax=1)
+    for i in range(4):
+        for j in range(4):
+            ax.text(j, i, f"{cmn[i, j]:.2f}\n({cm[i, j]})", ha="center", va="center", fontsize=8,
+                    color="white" if cmn[i, j] > 0.6 else "black")
+    ax.set_xticks(range(4), SHORT, rotation=30, ha="right")
+    ax.set_yticks(range(4), SHORT)
+    ax.set_xlabel("Predicted")
+    ax.set_ylabel("True")
+    ax.set_title(m, fontsize=10)
+plt.tight_layout()
+plt.show()
+```
+
+```{python}
+#| label: error-setup
+test_meta = meta[te].reset_index(drop=True).assign(
+    true=[CLASSES[i] for i in y_test],
+    pred=[CLASSES[i] for i in preds[BEST]],
+    confidence=probas[BEST].max(axis=1),
+    correct=preds[BEST] == y_test,
+)
+
+
+def gallery(rows, ncols=5, title_fn=None):
+    rows = rows.head(ncols * 2)
+    nrows = int(np.ceil(len(rows) / ncols)) or 1
+    fig, axes = plt.subplots(nrows, ncols, figsize=(2.3 * ncols, 3.0 * nrows), squeeze=False)
+    for ax in axes.ravel():
+        ax.axis("off")
+    for ax, (_, r) in zip(axes.ravel(), rows.iterrows()):
+        ax.imshow(load_rgb(r["example_path"])[86:246, 86:246])
+        ax.set_title(title_fn(r), fontsize=7.5)
+    plt.tight_layout()
+    plt.show()
+```
+
+::: {.callout-note collapse="true"}
+## Example errors of the best model (click to expand)
+
+```{python}
+#| label: fig-errors
+#| fig-cap: 'Misclassified test events of the best model, most confident mistakes first (centre crop, contrast-stretched). Title: true class → predicted class (confidence).'
+wrong = test_meta[~test_meta["correct"]].sort_values("confidence", ascending=False)
+gallery(wrong, title_fn=lambda r: f"{r['true']}\n→ {r['pred']} ({r['confidence']:.2f})\n{r['label']}")
+```
+
+:::
+
+::: {.callout-note collapse="true"}
+## Grassland/shrubland vs. smallholder agriculture (click to expand)
+
+```{python}
+#| label: fig-grass-small
+#| fig-cap: Test events that are truly grassland/shrubland or smallholder agriculture, mixed up with each other by the best model.
+pair = test_meta[(~test_meta["correct"]) & test_meta["true"].isin(CLASSES[1:3]) & test_meta["pred"].isin(CLASSES[1:3])]
+gallery(pair.sample(min(10, len(pair)), random_state=SEED),
+        title_fn=lambda r: f"{r['true']}\n→ {r['pred']} ({r['confidence']:.2f})")
+```
+
+:::
+
+::: {.callout-note collapse="true"}
+## Correct predictions per class (click to expand)
+
+```{python}
+#| label: fig-correct
+#| fig-cap: Correctly classified test events of the best model, two random examples per class.
+right = pd.concat([test_meta[test_meta["correct"] & (test_meta["true"] == c)].sample(2, random_state=SEED) for c in CLASSES])
+gallery(right, ncols=4, title_fn=lambda r: f"{r['true']} ({r['confidence']:.2f})\n{r['label']}")
+```
+
+:::
+
+```{python}
+#| label: tbl-confidence
+#| tbl-cap: 'Best model: performance when only predictions above a confidence threshold are kept (the rest would go to a human interpreter).'
+conf_rows = []
+for t in [0.0, 0.5, 0.6, 0.7, 0.8, 0.9]:
+    keep = (test_meta["confidence"] >= t).to_numpy()
+    if keep.sum() < 10:  # too few events left to say anything
+        continue
+    conf_rows.append([t, keep.mean(), accuracy_score(y_test[keep], preds[BEST][keep]),
+                      macro_f1(y_test[keep], preds[BEST][keep])])
+pd.DataFrame(conf_rows, columns=["Threshold", "Share of events kept", "Accuracy", "Macro-F1"]).style.format(
+    {"Threshold": "{:.1f}", "Share of events kept": "{:.0%}", "Accuracy": "{:.3f}", "Macro-F1": "{:.3f}"}
+).hide(axis="index")
+```
+
+```{python}
+#| label: fig-year
+#| fig-cap: 'Best model: test accuracy by year of the forest loss (bar labels: number of test events). Images were taken between 2013 and 2020, so older events had more time to change before they were photographed.'
+by_year = test_meta.groupby("year")["correct"].agg(["mean", "size"])
+fig, ax = plt.subplots(figsize=(8, 3))
+bars = ax.bar(by_year.index.astype(str), by_year["mean"], color=COLORS.get(BEST, "#3b78b0"))
+ax.bar_label(bars, labels=by_year["size"], fontsize=7, padding=2)
+ax.set_ylabel("Test accuracy")
+ax.set_xlabel("Year of forest loss")
+ax.set_ylim(0, 1.05)
+plt.tight_layout()
+plt.show()
+```
+
+```{python}
+#| label: fig-map
+#| fig-cap: Location of test events; red crosses are misclassified by the best model.
+fig, ax = plt.subplots(figsize=(9, 3.6))
+ok = test_meta["correct"]
+ax.scatter(test_meta.loc[ok, "longitude"], test_meta.loc[ok, "latitude"], s=8, c="#9e9e9e", label="correct", alpha=0.7)
+ax.scatter(test_meta.loc[~ok, "longitude"], test_meta.loc[~ok, "latitude"], s=14, c="#c0392b", marker="x", label="misclassified")
+ax.set_xlabel("Longitude (°E)")
+ax.set_ylabel("Latitude (°)")
+ax.set_aspect("equal")
+ax.legend(frameon=False, fontsize=8)
+plt.tight_layout()
+plt.show()
+```
+
+```{python}
+#| label: tbl-islands
+#| tbl-cap: 'Main model: test accuracy per island (approximate coordinate boxes), with 95% Wilson confidence intervals.'
+def island(lon, lat):
+    if lon < 106.5: return "Sumatra"
+    if lat < -5.5 and lon < 125: return "Java/Nusa Tenggara"
+    if lon < 119: return "Kalimantan"
+    if lon < 126: return "Sulawesi"
+    if lon < 131: return "Maluku"
+    return "Papua"
+
+
+def wilson(k, n, z=1.96):
+    """95% confidence interval for a proportion (Wilson score interval)."""
+    p = k / n
+    centre = (p + z**2 / (2 * n)) / (1 + z**2 / n)
+    half = z * np.sqrt(p * (1 - p) / n + z**2 / (4 * n**2)) / (1 + z**2 / n)
+    return centre - half, centre + half
+
+
+isl = test_meta.assign(island=[island(lo, la) for lo, la in zip(test_meta["longitude"], test_meta["latitude"])])
+rows = []
+for name, d in isl.groupby("island"):
+    lo, hi = wilson(d["correct"].sum(), len(d))
+    rows.append([name, len(d), d["correct"].mean(), f"[{lo:.2f}, {hi:.2f}]", (d["true"] == "Plantation").mean()])
+pd.DataFrame(rows, columns=["Island", "Test events", "Accuracy", "95% CI", "Share plantation"]).sort_values(
+    "Test events", ascending=False).style.format({"Accuracy": "{:.2f}", "Share plantation": "{:.0%}"}).hide(axis="index")
+```
+
+```{python}
+#| label: fig-importance
+#| fig-cap: 'Random forest: the ten most important band statistics (mean decrease in impurity).'
+imp = pd.Series(selected["Random forest"].feature_importances_, index=stat_names).sort_values().tail(10)
+fig, ax = plt.subplots(figsize=(6, 3.2))
+ax.barh(imp.index, imp.values, color=COLORS["Random forest"])
+ax.set_xlabel("Importance")
+plt.tight_layout()
+plt.show()
+```
+
+## Discussion
+
+**Interpretation.** Transfer learning beats the band-statistics forest by 0.08 macro-F1, gaining 0.11–0.14 on every class except "other". This is consistent with the network capturing spatial pattern, such as plantation grids, that band statistics lose. Band statistics help "other", possibly through the infrared signatures of mining and fish ponds. Several of the most confident errors suggest label ambiguity rather than model failure (@fig-errors, @fig-grass-small): the most confident one, grassland predicted as plantation at 0.98, shows a plantation grid inside the crop. Sulawesi's lower accuracy may reflect its class mix, which has few plantations (@tbl-islands). The gap to ForestNet (0.75) likely reflects frozen features, composites without scene augmentation, no land-cover pretraining or auxiliary data, and a single selected run rather than the best of ten (Irvin et al., 2020).
+
+**Impacts.** Automated attribution could make nationwide monitoring cheap and consistent, supporting subnational policy and EUDR due diligence. However, confusing smallholders with plantations could shift enforcement onto poor farmers or let companies off the hook, and the model is weaker on smallholder agriculture than on plantation. A confidence threshold keeps a human in the loop: at ≥ 0.9, the model labels 19% of test events at 95% accuracy and passes the rest to experts. In practice, the threshold would be set on validation data, not the test set.
+
+**Limitations.** Results cover Indonesia only. Images from 2013–2020 were taken a median of 4 years (range 1–15) after the loss, so they show later land use, not necessarily the original driver. Each label comes from a single expert interpreter (Irvin et al., 2020), and the frozen RGB features never adapt to satellite imagery.
+
+**Conclusion.** Frozen ImageNet features with a logistic regression classify deforestation drivers clearly better than band statistics, reaching 0.65 test macro-F1. Fine-tuning, scene augmentation and infrared input are natural next steps.
+
+## AI usage statement
+
+For this project I used Claude (Anthropics) to help me write and understand the code, understand Quarto and how to push it to GitHub, and to receive feedback on written text.
+
+## References
+
+Austin, K. G., Schwantes, A., Gu, Y., & Kasibhatla, P. S. (2019). What causes deforestation in Indonesia? *Environmental Research Letters, 14*(2), 024007. <https://doi.org/10.1088/1748-9326/aaf6db>
+
+Hansen, M. C., Potapov, P. V., Moore, R., et al. (2013). High-resolution global maps of 21st-century forest cover change. *Science, 342*(6160), 850–853. <https://doi.org/10.1126/science.1244693>
+
+Irvin, J., Sheng, H., Ramachandran, N., Johnson-Yu, S., Zhou, S., Story, K., Rustowicz, R., Elsworth, C., Austin, K., & Ng, A. Y. (2020). ForestNet: Classifying drivers of deforestation in Indonesia using deep learning on satellite imagery. *NeurIPS 2020 Workshop on Tackling Climate Change with Machine Learning*. <https://arxiv.org/abs/2011.05479>
+
+Jong, H. N. (2026, April 29). Tropical forest loss falls in 2025, but world still off track on deforestation goals. *Mongabay*. <https://news.mongabay.com/2026/04/tropical-forest-loss-falls-in-2025-but-world-still-off-track-on-deforestation-goals/>
+
+Regulation (EU) 2023/1115 of the European Parliament and of the Council of 31 May 2023 on the making available on the Union market and the export from the Union of certain commodities and products associated with deforestation and forest degradation and repealing Regulation (EU) No 995/2010. <http://data.europa.eu/eli/reg/2023/1115/oj>
+
+Regulation (EU) 2025/2650 of the European Parliament and of the Council of 19 December 2025 amending Regulation (EU) 2023/1115 as regards certain obligations of operators and traders. *Official Journal of the European Union*, L 2025/2650, 23 December 2025. <http://data.europa.eu/eli/reg/2025/2650/oj>
+
+Wightman, R., Touvron, H., & Jégou, H. (2021). ResNet strikes back: An improved training procedure in timm. *arXiv*. <https://arxiv.org/abs/2110.00476>
+
+Dataset: <https://stanfordmlgroup.github.io/projects/forestnet>. Code and cached features: `src/features.py` and `results/` in the project repository.
+
+
